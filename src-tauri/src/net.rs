@@ -43,7 +43,7 @@ pub fn is_web_url(link: &str) -> bool {
     Url::parse(link).is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host_str().is_some())
 }
 
-/// Called with the number of bytes handed to the connection so far.
+/// Called with the size of each piece as it is handed to the connection.
 pub type OnSent = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// A server reply to `PATCH /api/files/{name}`.
@@ -108,21 +108,34 @@ impl Api {
         Ok(res.send().await?.status().as_u16())
     }
 
+    /// Whether the server takes chunks ahead of their turn. Servers up to 0.9.3 don't.
+    pub async fn takes_ahead(&self) -> bool {
+        let res = self.client.get(format!("{}/api/ping", self.base)).bearer_auth(&self.token).timeout(SHORT_TIMEOUT);
+        res.send().await.is_ok_and(|res| res.headers().contains_key("upload-ahead"))
+    }
+
     /// `DELETE /api/files/{name}`, returning the status code.
     pub async fn delete(&self, name: &str) -> reqwest::Result<u16> {
         let res = self.client.delete(self.file_url(name)).bearer_auth(&self.token).timeout(SHORT_TIMEOUT);
         Ok(res.send().await?.status().as_u16())
     }
 
-    pub async fn patch(&self, name: &str, offset: u64, total: u64, body: Vec<Vec<u8>>, on_sent: OnSent) -> reqwest::Result<Reply> {
+    /// Sends one chunk. With `ahead`, the server may get it before the chunks it follows.
+    pub async fn patch(
+        &self,
+        name: &str,
+        offset: u64,
+        total: u64,
+        ahead: bool,
+        body: Vec<Vec<u8>>,
+        on_sent: OnSent,
+    ) -> reqwest::Result<Reply> {
         let len: u64 = body.iter().map(|p| p.len() as u64).sum();
-        let mut sent = 0;
         let stream = futures_util::stream::iter(body.into_iter().map(move |piece| {
-            sent += piece.len() as u64;
-            on_sent(sent);
+            on_sent(piece.len() as u64);
             Ok::<_, std::convert::Infallible>(piece)
         }));
-        let res = self
+        let mut req = self
             .client
             .patch(self.file_url(name))
             .bearer_auth(&self.token)
@@ -130,9 +143,11 @@ impl Api {
             .header("Upload-Length", total)
             .header(CONTENT_LENGTH, len)
             .timeout(PATCH_TIMEOUT)
-            .body(reqwest::Body::wrap_stream(stream))
-            .send()
-            .await?;
+            .body(reqwest::Body::wrap_stream(stream));
+        if ahead {
+            req = req.header("Upload-Ahead", 1);
+        }
+        let res = req.send().await?;
         let status = res.status().as_u16();
         let header = upload_offset(res.headers());
         Ok(match status {
