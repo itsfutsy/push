@@ -202,6 +202,9 @@ pub async fn send(
             Ok(Reply::Status(s)) => return Err(server_error(format!("The server refused the upload ({s})."))),
             Err(_) => network_error(),
         };
+        if offset > start {
+            retries = 0;
+        }
         let Some(delay) = BACKOFF.get(retries) else { return Err(failure) };
         retries += 1;
         measure = MEASURE_AGAIN;
