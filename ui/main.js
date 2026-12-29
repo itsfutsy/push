@@ -137,7 +137,8 @@ function renderZone() {
 
   const action = $('zone-action');
   action.hidden = !v.action;
-  action.textContent = v.action ?? '';
+  // Redrawing the label between press and release loses the click.
+  if (changed) action.textContent = v.action ?? '';
   if (v.actionLabel) action.setAttribute('aria-label', v.actionLabel);
   else action.removeAttribute('aria-label');
 

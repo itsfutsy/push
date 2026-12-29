@@ -9,7 +9,7 @@ use std::{
 
 use axum::{
     Router,
-    body::{Body, HttpBody},
+    body::{Body, HttpBody, to_bytes},
     extract::{MatchedPath, Path, Request, State, rejection::PathRejection},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -18,7 +18,11 @@ use axum::{
 };
 use futures_util::StreamExt;
 use subtle::ConstantTimeEq;
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    sync::{Notify, Semaphore},
+};
 use tower::ServiceExt;
 use tower_http::{
     services::ServeFile,
@@ -29,12 +33,20 @@ use tracing::Level;
 
 /// Clients send 8 MiB chunks.
 const MAX_CHUNK: u64 = 10 * 1024 * 1024;
+/// Chunks held in memory at once, over all uploads. The app has at most 3 waiting, so only a
+/// crowd meets this, and it starts over when it does.
+const MAX_AHEAD: usize = 32;
+/// Longer than the app waits for a reply.
+const HOLD_FOR: Duration = Duration::from_secs(60);
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const CLEANUP_EVERY: Duration = Duration::from_secs(60 * 60);
 
 const UPLOAD_OFFSET: HeaderName = HeaderName::from_static("upload-offset");
 const UPLOAD_LENGTH: HeaderName = HeaderName::from_static("upload-length");
 const UPLOAD_COMPLETE: HeaderName = HeaderName::from_static("upload-complete");
+/// On a ping reply: this server takes chunks ahead of their turn. On a chunk: hold it until
+/// the bytes before it are here.
+const UPLOAD_AHEAD: HeaderName = HeaderName::from_static("upload-ahead");
 
 const ROBOTS_TAG: &str = "noindex, nofollow, noarchive, nosnippet, noimageindex";
 const CSP: &str =
@@ -84,7 +96,8 @@ struct App {
     files: PathBuf,
     /// Same volume as `files`, so the final rename is atomic.
     tmp: PathBuf,
-    uploading: Arc<Mutex<HashSet<String>>>,
+    uploading: Arc<Uploading>,
+    ahead: Arc<Semaphore>,
 }
 
 impl App {
@@ -133,6 +146,7 @@ impl App {
             files,
             tmp,
             uploading: Arc::default(),
+            ahead: Arc::new(Semaphore::new(MAX_AHEAD)),
         })
     }
 
@@ -141,11 +155,35 @@ impl App {
     }
 
     fn lock(&self, name: &str) -> Option<UploadLock> {
-        let fresh = self.uploading.lock().unwrap().insert(name.to_owned());
+        let fresh = self.uploading.names.lock().unwrap().insert(name.to_owned());
         fresh.then(|| UploadLock {
-            set: self.uploading.clone(),
+            uploading: self.uploading.clone(),
             name: name.to_owned(),
         })
+    }
+
+    /// Waits until `part` has every byte before `offset`, then locks it. `None` if that takes
+    /// too long.
+    async fn turn(
+        &self,
+        name: &str,
+        part: &fs::File,
+        offset: u64,
+    ) -> io::Result<Option<UploadLock>> {
+        let turn = async {
+            loop {
+                let unlocked = self.uploading.unlocked.notified();
+                if part.metadata().await?.len() >= offset
+                    && let Some(lock) = self.lock(name)
+                {
+                    return Ok(Some(lock));
+                }
+                unlocked.await;
+            }
+        };
+        tokio::time::timeout(HOLD_FOR, turn)
+            .await
+            .unwrap_or(Ok(None))
     }
 
     fn remove_stale_parts(&self) -> io::Result<usize> {
@@ -171,14 +209,21 @@ impl App {
     }
 }
 
+#[derive(Default)]
+struct Uploading {
+    names: Mutex<HashSet<String>>,
+    unlocked: Notify,
+}
+
 struct UploadLock {
-    set: Arc<Mutex<HashSet<String>>>,
+    uploading: Arc<Uploading>,
     name: String,
 }
 
 impl Drop for UploadLock {
     fn drop(&mut self) {
-        self.set.lock().unwrap().remove(&self.name);
+        self.uploading.names.lock().unwrap().remove(&self.name);
+        self.uploading.unlocked.notify_waiters();
     }
 }
 
@@ -216,7 +261,10 @@ fn inline_type(ext: &str) -> Option<&'static str> {
 
 fn router(app: Arc<App>) -> Router {
     let api = Router::new()
-        .route("/api/ping", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/api/ping",
+            get(|| async { (StatusCode::NO_CONTENT, [(UPLOAD_AHEAD, "1")]) }),
+        )
         .route(
             "/api/files/{name}",
             patch(upload).head(upload_status).delete(delete),
@@ -453,11 +501,12 @@ async fn delete(State(app): State<Arc<App>>, Path(name): Path<String>) -> Result
 }
 
 /// PATCH /api/files/{name}: appends bytes `[offset, offset + len)` of a `total`-byte upload.
+/// With `Upload-Ahead`, a chunk may arrive before the ones it follows.
 async fn upload(
     State(app): State<Arc<App>>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    body: Body,
+    mut body: Body,
 ) -> Result {
     let number = |h: &HeaderName| headers.get(h)?.to_str().ok()?.parse::<u64>().ok();
     // hyper rejects a malformed Content-Length; bodies without one are capped while streaming.
@@ -472,17 +521,18 @@ async fn upload(
         return Ok(bad_request());
     }
 
-    let lock = app.lock(&name);
+    let ahead = headers.contains_key(&UPLOAD_AHEAD);
+    let lock = if ahead { None } else { app.lock(&name) };
     if file_len(&app.files.join(&name)).await?.is_some() {
         return Ok(conflict("exists"));
     }
-    let Some(lock) = lock else {
+    if lock.is_none() && !ahead {
         return Ok(conflict("busy"));
-    };
+    }
 
     let opened = fs::OpenOptions::new()
         .append(true)
-        .create(offset == 0)
+        .create(offset == 0 || ahead)
         .open(app.part(&name))
         .await;
     let file = match opened {
@@ -491,6 +541,27 @@ async fn upload(
             return Ok(offset_conflict(0));
         }
         Err(e) => return Err(e.into()),
+    };
+
+    let _held;
+    let lock = match lock {
+        Some(lock) => lock,
+        None => {
+            let Ok(permit) = app.ahead.clone().try_acquire_owned() else {
+                return Ok(conflict("busy"));
+            };
+            _held = permit;
+            // Read before waiting: a proxy can carry several chunks on one connection, where an
+            // unread one blocks the chunk it waits for.
+            let Ok(bytes) = to_bytes(body, MAX_CHUNK as usize).await else {
+                return Ok(bad_request());
+            };
+            body = Body::from(bytes);
+            let Some(lock) = app.turn(&name, &file, offset).await? else {
+                return Ok(conflict("busy"));
+            };
+            lock
+        }
     };
     let on_disk = file.metadata().await?.len();
     if on_disk != offset {
@@ -640,5 +711,69 @@ fn main() -> ExitCode {
             tracing::error!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAME: &str = "abcdef.txt";
+    const TOKEN: &str = "test-token";
+
+    fn app(test: &str) -> Arc<App> {
+        let dir = std::env::temp_dir().join(format!("push-server-{test}-{}", std::process::id()));
+        let (files, tmp) = (dir.join("files"), dir.join("tmp"));
+        for dir in [&files, &tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        Arc::new(App {
+            token: TOKEN.into(),
+            public_url: "https://share.example.com".into(),
+            root_redirect: None,
+            files,
+            tmp,
+            uploading: Arc::default(),
+            ahead: Arc::new(Semaphore::new(MAX_AHEAD)),
+        })
+    }
+
+    async fn send(app: &Arc<App>, offset: u64, ahead: bool, body: &'static str) -> StatusCode {
+        let mut req = Request::patch(format!("/api/files/{NAME}"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(UPLOAD_OFFSET, offset)
+            .header(UPLOAD_LENGTH, 6);
+        if ahead {
+            req = req.header(UPLOAD_AHEAD, 1);
+        }
+        let req = req.body(Body::from(body)).unwrap();
+        router(app.clone()).oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn chunks_sent_ahead_land_in_order() {
+        let app = app("ahead");
+        let replies = tokio::join!(
+            send(&app, 4, true, "ef"),
+            send(&app, 2, true, "cd"),
+            send(&app, 0, false, "ab"),
+        );
+        assert_eq!(
+            replies,
+            (
+                StatusCode::CREATED,
+                StatusCode::ACCEPTED,
+                StatusCode::ACCEPTED
+            )
+        );
+        assert_eq!(std::fs::read(app.files.join(NAME)).unwrap(), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn an_early_chunk_without_the_header_is_refused() {
+        let app = app("plain");
+        assert_eq!(send(&app, 0, false, "ab").await, StatusCode::ACCEPTED);
+        assert_eq!(send(&app, 4, false, "ef").await, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(app.part(NAME)).unwrap(), b"ab");
     }
 }
